@@ -113,6 +113,7 @@ pub fn on_page_load<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPayload<
 }
 
 /// The UI got a step further.
+#[allow(clippy::needless_pass_by_value, reason = "Tauri command signature")]
 #[tauri::command]
 pub fn splash_progress(app: AppHandle, stage: &str) {
   let Some(stage) = STAGES.into_iter().find(|known| *known == stage) else {
@@ -125,6 +126,7 @@ pub fn splash_progress(app: AppHandle, stage: &str) {
 }
 
 /// The UI has drawn its first real screen.
+#[allow(clippy::needless_pass_by_value, reason = "Tauri command signature")]
 #[tauri::command]
 pub fn splash_ready(app: AppHandle) {
   hand_off(&app);

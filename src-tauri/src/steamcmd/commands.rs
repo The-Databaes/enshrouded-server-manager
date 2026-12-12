@@ -1,3 +1,7 @@
+// Tauri hands commands their `State` and `AppHandle` by value; borrowing
+// them instead isn't an option.
+#![allow(clippy::needless_pass_by_value, reason = "Tauri command signatures")]
+
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;

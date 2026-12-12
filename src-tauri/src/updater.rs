@@ -16,12 +16,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
+use tokio::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::server::runtime::STOP_TIMEOUT;
@@ -29,7 +30,15 @@ use crate::state::AppState;
 
 /// A check that hasn't answered by then has failed (a captive portal, a
 /// stalled proxy): better to say so than to spin forever.
+///
+/// Applied to the check alone, not with the plugin's `timeout` setting: the
+/// plugin hands that to the update it returns, where it caps the whole
+/// download, so anything taking longer than this to download would fail.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A download that has received nothing for this long has stalled. Only an
+/// idle connection counts: a slow one takes as long as it needs.
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Download progress is sent at most this often. The plugin reports every
 /// chunk, a few KB each: forwarding them all would flood the IPC bridge.
@@ -113,13 +122,10 @@ pub async fn app_update_check(
   if state.updater.is_installing() {
     return Err(Error::Update("An update is being installed.".into()));
   }
-  let update = app
-    .updater_builder()
-    .timeout(CHECK_TIMEOUT)
-    .build()
-    .map_err(update_error)?
-    .check()
+  let updater = app.updater_builder().build().map_err(update_error)?;
+  let update = tokio::time::timeout(CHECK_TIMEOUT, updater.check())
     .await
+    .map_err(|_| offline())?
     .map_err(update_error)?;
   let available = update.as_ref().map(AvailableUpdate::from);
   // An install that started meanwhile keeps the update it took.
@@ -183,19 +189,54 @@ pub async fn app_update_install(
 async fn download(update: &Update, on_event: &Channel<InstallEvent>) -> Result<Vec<u8>> {
   let mut downloaded: u64 = 0;
   let mut last_sent: Option<Instant> = None;
-  update
-    .download(
-      |chunk, total| {
-        downloaded = downloaded.saturating_add(u64::try_from(chunk).unwrap_or(u64::MAX));
-        if last_sent.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
-          last_sent = Some(Instant::now());
-          let _ = on_event.send(InstallEvent::Downloading { downloaded, total });
-        }
-      },
-      || {},
-    )
-    .await
-    .map_err(update_error)
+  let activity = Activity::new();
+  let download = update.download(
+    |chunk, total| {
+      activity.touch();
+      downloaded = downloaded.saturating_add(u64::try_from(chunk).unwrap_or(u64::MAX));
+      if last_sent.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
+        last_sent = Some(Instant::now());
+        let _ = on_event.send(InstallEvent::Downloading { downloaded, total });
+      }
+    },
+    || {},
+  );
+  tokio::select! {
+    result = download => result.map_err(update_error),
+    () = activity.idle_for(DOWNLOAD_STALL_TIMEOUT) => Err(Error::UpdateOffline(
+      "The download stopped coming through. Check your internet connection, then try again.".into(),
+    )),
+  }
+}
+
+/// When a transfer last received anything.
+struct Activity(Mutex<Instant>);
+
+impl Activity {
+  fn new() -> Self {
+    Self(Mutex::new(Instant::now()))
+  }
+
+  fn touch(&self) {
+    *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+  }
+
+  /// Resolves once nothing has arrived for `limit`.
+  async fn idle_for(&self, limit: Duration) {
+    loop {
+      let deadline = *self.0.lock().unwrap_or_else(PoisonError::into_inner) + limit;
+      if Instant::now() >= deadline {
+        return;
+      }
+      tokio::time::sleep_until(deadline).await;
+    }
+  }
+}
+
+fn offline() -> Error {
+  Error::UpdateOffline(
+    "Couldn't reach the update server. Check your internet connection, then try again.".into(),
+  )
 }
 
 /// The plugin's errors, in words a server owner can act on.
@@ -203,9 +244,7 @@ fn update_error(error: tauri_plugin_updater::Error) -> Error {
   use tauri_plugin_updater::Error as E;
   match error {
     E::ReleaseNotFound => Error::UpdateNoRelease("No release of the manager has been published yet.".into()),
-    E::Reqwest(_) | E::Network(_) => Error::UpdateOffline(
-      "Couldn't reach the update server. Check your internet connection, then try again.".into(),
-    ),
+    E::Reqwest(_) | E::Network(_) => offline(),
     E::Minisign(_)
     | E::Base64(_)
     | E::SignatureUtf8(_)
@@ -243,6 +282,28 @@ mod tests {
   fn a_release_without_a_windows_build_is_a_plain_failure() {
     assert_eq!(kind(E::TargetNotFound("windows-x86_64".into())), "update");
     assert_eq!(kind(E::InsecureTransportProtocol), "update");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_download_stalls_only_when_nothing_arrives() {
+    let activity = Activity::new();
+    // Data every 30s keeps a download alive well past the limit...
+    let trickle = async {
+      for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        activity.touch();
+      }
+    };
+    let stalled = tokio::select! {
+      () = trickle => false,
+      () = activity.idle_for(DOWNLOAD_STALL_TIMEOUT) => true,
+    };
+    assert!(!stalled, "a slow but steady download isn't a stall");
+
+    // ...and it stalls once data stops coming.
+    let quiet_since = Instant::now();
+    activity.idle_for(DOWNLOAD_STALL_TIMEOUT).await;
+    assert_eq!(quiet_since.elapsed(), DOWNLOAD_STALL_TIMEOUT);
   }
 
   #[test]

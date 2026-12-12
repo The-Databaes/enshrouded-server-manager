@@ -30,12 +30,11 @@ pub fn run() {
     // (and reach on_page_load) before setup gets a look in.
     .manage(Splash::new())
     .setup(|app| {
-      app
-        .handle()
-        .plugin(tauri_plugin_updater::Builder::new().build())?;
-      splash::arm_fallback(app.handle());
-      let data_dir = app.path().home_dir()?.join(state::DATA_DIR_NAME);
-      app.manage(AppState::load(data_dir, Arc::new(app.handle().clone()))?);
+      // Not `?`: Tauri panics on a setup error, which a release build (no
+      // console) turns into the app silently never appearing.
+      if let Err(error) = set_up(app.handle()) {
+        fail_to_start(&error);
+      }
       Ok(())
     })
     .on_page_load(splash::on_page_load)
@@ -89,7 +88,8 @@ pub fn run() {
       app_quit,
     ])
     .build(tauri::generate_context!())
-    .expect("error while building tauri application")
+    // E.g. the WebView2 runtime is missing.
+    .unwrap_or_else(|error| fail_to_start(&error))
     .run(|app, event| {
       // Last line of defence (e.g. the UI didn't get to ask): never leave
       // without giving the server its chance to save.
@@ -98,6 +98,29 @@ pub fn run() {
         tauri::async_runtime::block_on(runtime.shut_down(STOP_TIMEOUT));
       }
     });
+}
+
+/// Everything that has to work before the UI can be used.
+fn set_up(app: &AppHandle) -> Result<()> {
+  app.plugin(tauri_plugin_updater::Builder::new().build())?;
+  splash::arm_fallback(app);
+  let data_dir = app.path().home_dir()?.join(state::DATA_DIR_NAME);
+  app.manage(AppState::load(data_dir, Arc::new(app.clone()))?);
+  Ok(())
+}
+
+/// Tell the user why the app can't start, then exit. Nothing is running yet
+/// (the server is only ever started from the UI), so there's nothing to
+/// shut down first.
+fn fail_to_start(problem: &dyn std::fmt::Display) -> ! {
+  eprintln!("The app couldn't start: {problem}");
+  rfd::MessageDialog::new()
+    .set_level(rfd::MessageLevel::Error)
+    .set_title("Enshrouded Server Manager")
+    .set_description(format!("The app couldn't start.\n\n{problem}"))
+    .set_buttons(rfd::MessageButtons::Ok)
+    .show();
+  std::process::exit(1);
 }
 
 /// Sent when the window is closed while the server is running.

@@ -304,10 +304,7 @@ mod tests {
     assert_eq!(doc["gameSettings"]["playerHealthFactor"], 1.5);
     assert_eq!(doc["gameSettings"]["newWorldSetting"], "Keep");
     assert_eq!(doc["bannedAccounts"], json!([{ "accountIdHash": "b" }]));
-    let keys: Vec<&String> = doc
-      .as_object()
-      .map(|m| m.keys().collect())
-      .unwrap_or_default();
+    let keys: Vec<&String> = doc.as_object().map_or_default(|m| m.keys().collect());
     assert_eq!(
       keys,
       [

@@ -4,6 +4,9 @@ version = "0.1.0"
 description = "Install, run and update an Enshrouded dedicated server"
 authors = ["you"]
 edition = "2021"
+# An app, not a library: never published to crates.io (which also exempts it
+# from clippy's crates.io metadata checks).
+publish = false
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -34,11 +37,15 @@ tokio = { version = "1.53.2", features = ["macros", "net", "rt", "sync", "time"]
 tokio-util = "0.7.20"
 portable-pty = "0.9.0"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+# Native message box for when the app can't start (there's no window yet to
+# show it in). Same version and features as tauri-plugin-dialog's, so it adds
+# nothing to the build.
+rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
 
 [lints.rust]
 unsafe_code = "forbid"
 
-[workspace.lints.clippy]
+[lints.clippy]
 # Deny all warnings - treat them as errors
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
@@ -46,6 +53,9 @@ cargo = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+# Tauri's dependency tree carries several versions of the windows crates,
+# syn and others; nothing this crate can change.
+multiple_crate_versions = "allow"
 
 # Unimplemented items can be left as warnings
 todo = "warn"
@@ -70,4 +80,6 @@ missing_panics_doc = "warn"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# Paused clock, so timeout tests run instantly and deterministically.
+tokio = { version = "1.53.2", features = ["test-util"] }
 

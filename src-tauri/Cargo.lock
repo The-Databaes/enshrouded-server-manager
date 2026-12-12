@@ -876,6 +876,7 @@ version = "0.1.0"
 dependencies = [
  "portable-pty",
  "reqwest",
+ "rfd",
  "serde",
  "serde_json",
  "sysinfo",

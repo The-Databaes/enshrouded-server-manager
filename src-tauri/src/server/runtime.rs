@@ -533,6 +533,29 @@ impl Shared {
     history.push_back(PlayerSample { at: now(), players });
   }
 
+  /// A requested stop has taken longer than [`STOP_TIMEOUT`]: force it.
+  fn force_overdue_stop(&self) {
+    self.log(
+      LineKind::Error,
+      [format!(
+        "The server didn't shut down within {} minutes.",
+        STOP_TIMEOUT.as_secs() / 60
+      )],
+    );
+    let process = lock(&self.state)
+      .run
+      .as_ref()
+      .map(|r| Arc::clone(&r.process));
+    self.change(|s| {
+      if let Some(run) = s.run.as_mut() {
+        run.stop = run.stop.map(|(_, i, at)| (StopKind::Forced, i, at));
+      }
+    });
+    if let Some(process) = process {
+      let _ = process.kill();
+    }
+  }
+
   /// The process has exited: record how, and go back to stopped.
   fn finished(&self, code: Option<u32>) {
     let mut exit = None;
@@ -593,7 +616,7 @@ impl State {
       usage: run.and_then(|r| r.usage),
       total_memory_bytes: total_memory,
       query: run.and_then(|r| r.query.clone()),
-      players: run.map(Run::players).unwrap_or_default(),
+      players: run.map_or_default(Run::players),
       last_exit: self.last_exit.clone(),
       external_pid: self.external_pid,
     }
@@ -723,25 +746,7 @@ async fn monitor(
       shared.record_players(status.query.as_ref().map_or(0, |q| q.players));
     }
     if overdue {
-      shared.log(
-        LineKind::Error,
-        [format!(
-          "The server didn't shut down within {} minutes.",
-          STOP_TIMEOUT.as_secs() / 60
-        )],
-      );
-      let process = lock(&shared.state)
-        .run
-        .as_ref()
-        .map(|r| Arc::clone(&r.process));
-      shared.change(|s| {
-        if let Some(run) = s.run.as_mut() {
-          run.stop = run.stop.map(|(_, i, at)| (StopKind::Forced, i, at));
-        }
-      });
-      if let Some(process) = process {
-        let _ = process.kill();
-      }
+      shared.force_overdue_stop();
     }
   }
 }

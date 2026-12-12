@@ -3,5 +3,5 @@ fn main() {
   // icon via `generate_context!`), but nothing tells cargo to rebuild when they
   // change, so `pnpm assets` alone would leave the old icon in the app.
   println!("cargo:rerun-if-changed=icons");
-  tauri_build::build()
+  tauri_build::build();
 }

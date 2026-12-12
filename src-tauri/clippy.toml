@@ -1,1 +1,3 @@
+# A failing test should fail loudly; `panic = "deny"` is for app code.
+allow-panic-in-tests = true
 doc-valid-idents = ["SteamCMD", "ConPTY", "KeyValues", "StateFlags", ".."]

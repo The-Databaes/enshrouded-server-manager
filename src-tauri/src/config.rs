@@ -85,8 +85,15 @@ impl ConfigStore {
             "config: {} is unreadable ({err}); starting fresh",
             path.display()
           );
+          // Keep a copy to look at if we can, but a file that's no use to us
+          // anyway mustn't stop the app: the next save replaces it.
           let aside = path.with_extension("json.corrupt");
-          fs::rename(&path, &aside).at("move aside", &path)?;
+          if let Err(err) = fs::rename(&path, &aside) {
+            eprintln!(
+              "config: couldn't move it aside to {} ({err})",
+              aside.display()
+            );
+          }
           AppConfig::default()
         }
       },
@@ -170,6 +177,20 @@ mod tests {
     let store = ConfigStore::load(dir.path())?;
     assert_eq!(store.get(), AppConfig::default());
     assert!(dir.path().join("config.json.corrupt").exists());
+    Ok(())
+  }
+
+  #[test]
+  fn corrupt_file_that_cannot_be_moved_aside_still_loads() -> Result<()> {
+    let dir = tempfile::tempdir().at("create", Path::new("tempdir"))?;
+    fs::write(dir.path().join(CONFIG_FILE), "{ not json").at("write", dir.path())?;
+    // A non-empty folder where the copy would go makes the move fail.
+    let aside = dir.path().join("config.json.corrupt");
+    fs::create_dir(&aside).at("create", &aside)?;
+    fs::write(aside.join("keep"), "x").at("write", &aside)?;
+
+    let store = ConfigStore::load(dir.path())?;
+    assert_eq!(store.get(), AppConfig::default());
     Ok(())
   }
 
