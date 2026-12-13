@@ -75,16 +75,33 @@ impl UsageSampler {
 /// manager, or left over from an earlier session).
 pub fn find_server(install_dir: &Path) -> Option<u32> {
   let mut system = System::new();
-  system.refresh_processes_specifics(
-    ProcessesToUpdate::All,
-    true,
-    ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
-  );
-  system
+  // First pass: names and PIDs only (on Windows this uses
+  // NtQuerySystemInformation without calling OpenProcess on every unrelated
+  // or protected system/security process).
+  system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+  let candidates: Vec<Pid> = system
     .processes()
     .values()
-    .find(|p| is_server_in(p, install_dir))
-    .map(|p| p.pid().as_u32())
+    .filter(|p| p.name().eq_ignore_ascii_case(SERVER_EXECUTABLE))
+    .map(sysinfo::Process::pid)
+    .collect();
+  if candidates.is_empty() {
+    return None;
+  }
+  // Second pass: query the executable path only for matching server PIDs.
+  system.refresh_processes_specifics(
+    ProcessesToUpdate::Some(&candidates),
+    false,
+    ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+  );
+  candidates
+    .into_iter()
+    .find(|&pid| {
+      system
+        .process(pid)
+        .is_some_and(|p| is_server_in(p, install_dir))
+    })
+    .map(Pid::as_u32)
 }
 
 /// Force-close the server process `pid`, but only if it really is the

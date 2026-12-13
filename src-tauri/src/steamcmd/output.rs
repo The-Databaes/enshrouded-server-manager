@@ -12,9 +12,10 @@ pub struct Progress {
   pub total: Option<u64>,
 }
 
-/// Parse a progress line. Understands SteamCMD's self-update format
-/// (`[ 45%] Downloading update (17,768 of 39,457 KB)...`) and the
-/// `app_update` format
+/// Parse a progress line. Understands SteamCMD's self-update formats
+/// (`[ 45%] Downloading update (17,768 of 39,457 KB)...` on the console, or
+/// `Downloading update (17,768 of 39,457 KB)...` / `Download Complete.` in
+/// `bootstrap_log.txt`) and the `app_update` format
 /// (`Update state (0x61) downloading, progress: 54.03 (4760829688 / 8811579458)`).
 pub fn parse_progress(line: &str) -> Option<Progress> {
   let line = line.trim();
@@ -26,16 +27,37 @@ pub fn parse_progress(line: &str) -> Option<Progress> {
       .map_or(rest, |(l, _)| l)
       .trim_end_matches('.');
     // "(17,768 of 39,457 KB)"
-    let (current, total) = rest
-      .split_once('(')
-      .and_then(|(_, r)| r.split_once(" KB)"))
-      .and_then(|(nums, _)| nums.split_once(" of "))
-      .map_or((None, None), |(a, b)| (kb(a), kb(b)));
+    let (current, total) = parse_kb_pair(rest);
     return Some(Progress {
       percent: clamp(percent),
       label: (!label.is_empty()).then(|| label.to_owned()),
       current,
       total,
+    });
+  }
+
+  // `bootstrap_log.txt` format: `Downloading update (17,768 of 39,457 KB)...`
+  if let Some(rest) = line.strip_prefix("Downloading update (") {
+    let (current, total) = parse_kb_pair(&format!("({rest}"));
+    if let (Some(c), Some(t)) = (current, total) {
+      if t > 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let percent = clamp((c as f64 / t as f64) * 100.0);
+        return Some(Progress {
+          percent,
+          label: Some("Downloading update".into()),
+          current: Some(c),
+          total: Some(t),
+        });
+      }
+    }
+  }
+  if line.eq_ignore_ascii_case("Download Complete.") {
+    return Some(Progress {
+      percent: 100.0,
+      label: Some("Download Complete".into()),
+      current: None,
+      total: None,
     });
   }
 
@@ -59,6 +81,36 @@ pub fn parse_progress(line: &str) -> Option<Progress> {
     current,
     total: total.filter(|&t: &u64| t > 0),
   })
+}
+
+fn parse_kb_pair(text: &str) -> (Option<u64>, Option<u64>) {
+  text
+    .split_once('(')
+    .and_then(|(_, r)| r.split_once(" KB)"))
+    .and_then(|(nums, _)| nums.split_once(" of "))
+    .map_or((None, None), |(a, b)| (kb(a), kb(b)))
+}
+
+/// Whether a line from SteamCMD's `bootstrap_log.txt` is meaningful to show
+/// in the console (self-update status, progress, or errors), filtering out
+/// verbose internal host/metrics chatter.
+pub fn is_notable_bootstrap_line(line: &str) -> bool {
+  let line = line.trim();
+  [
+    "Checking for available update",
+    "Downloading update (",
+    "Download Complete.",
+    "Applying update",
+    "Extracting package",
+    "Installing update",
+    "Update complete",
+    "Verifying installation",
+    "Verification complete",
+    "Error:",
+    "Download failed:",
+  ]
+  .iter()
+  .any(|prefix| line.starts_with(prefix))
 }
 
 fn kb(s: &str) -> Option<u64> {
@@ -195,6 +247,20 @@ mod tests {
       Some(100.0)
     );
     assert_eq!(parse_progress("[----] Verifying installation..."), None);
+    let bootstrap = parse_progress("Downloading update (21,736 of 43,472 KB)...");
+    assert_eq!(
+      bootstrap,
+      Some(Progress {
+        percent: 50.0,
+        label: Some("Downloading update".into()),
+        current: Some(21_736 * 1024),
+        total: Some(43_472 * 1024),
+      })
+    );
+    assert_eq!(
+      parse_progress("Download Complete.").map(|p| p.percent),
+      Some(100.0)
+    );
   }
 
   #[test]

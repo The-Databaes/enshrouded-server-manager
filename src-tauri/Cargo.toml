@@ -33,17 +33,23 @@ thiserror = "2.0.21"
 # system-proxy picks up the Windows proxy settings.
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "system-proxy"] }
 zip = { version = "9.0.1", default-features = false, features = ["deflate"] }
-tokio = { version = "1.53.2", features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.53.2", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = "0.7.20"
-portable-pty = "0.9.0"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 # Native message box for when the app can't start (there's no window yet to
 # show it in). Same version and features as tauri-plugin-dialog's, so it adds
 # nothing to the build.
 rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
 
+[target.'cfg(windows)'.dependencies]
+# Used solely to deliver a standard Win32 CTRL_BREAK_EVENT to the dedicated
+# server's process group on shutdown (without ConPTY).
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
+
 [lints.rust]
-unsafe_code = "forbid"
+# Denied crate-wide; only the narrow Win32 CTRL_BREAK_EVENT helper in
+# `src/process.rs` opts in with `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
 
 [lints.clippy]
 # Deny all warnings - treat them as errors
