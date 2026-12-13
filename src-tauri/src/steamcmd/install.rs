@@ -4,7 +4,8 @@
 //! official bootstrapper zip at runtime. The zip only holds a small
 //! `steamcmd.exe`; the first run then downloads the rest of SteamCMD.
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
@@ -30,7 +31,10 @@ pub async fn install(
   emit(SteamCmdEvent::Log {
     line: format!("Downloading {DOWNLOAD_URL}"),
   });
-  let archive = download(DOWNLOAD_URL, cancel, |received, total| {
+  std::fs::create_dir_all(dest).at("create", dest)?;
+  let archive_path = dest.join("steamcmd.zip");
+  let cleanup = TempFile(archive_path.clone());
+  download_to_file(DOWNLOAD_URL, &archive_path, cancel, |received, total| {
     emit(SteamCmdEvent::Download { received, total });
   })
   .await?;
@@ -42,9 +46,14 @@ pub async fn install(
     line: format!("Unpacking into {}", dest.display()),
   });
   let owned_dest = dest.to_path_buf();
-  tokio::task::spawn_blocking(move || extract(&archive, &owned_dest))
-    .await
-    .map_err(|e| Error::SteamCmd(format!("Unpacking stopped unexpectedly: {e}")))??;
+  let owned_archive = archive_path.clone();
+  tokio::task::spawn_blocking(move || {
+    let file = File::open(&owned_archive).at("open", &owned_archive)?;
+    extract(file, &owned_dest)
+  })
+  .await
+  .map_err(|e| Error::SteamCmd(format!("Unpacking stopped unexpectedly: {e}")))??;
+  drop(cleanup);
 
   let exe = dest.join(EXECUTABLE_NAME);
   if !exe.is_file() {
@@ -79,11 +88,22 @@ pub async fn self_update(
   }
 }
 
-async fn download(
+/// Removes the temporary zip file when dropped, whether install succeeds,
+/// fails, or is cancelled.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_file(&self.0);
+  }
+}
+
+async fn download_to_file(
   url: &str,
+  dest: &Path,
   cancel: &CancellationToken,
   mut on_progress: impl FnMut(u64, Option<u64>),
-) -> Result<Vec<u8>> {
+) -> Result<()> {
   let client = reqwest::Client::builder()
     .user_agent(concat!(
       "enshrouded-server-manager/",
@@ -96,7 +116,8 @@ async fn download(
   };
 
   let total = response.content_length();
-  let mut bytes = Vec::with_capacity(total.and_then(|t| usize::try_from(t).ok()).unwrap_or(0));
+  let mut file = File::create(dest).at("create", dest)?;
+  let mut received: u64 = 0;
   on_progress(0, total);
   loop {
     let chunk = tokio::select! {
@@ -104,16 +125,18 @@ async fn download(
       c = response.chunk() => c?,
     };
     let Some(chunk) = chunk else { break };
-    bytes.extend_from_slice(&chunk);
-    on_progress(bytes.len() as u64, total);
+    file.write_all(&chunk).at("write", dest)?;
+    received = received.saturating_add(chunk.len() as u64);
+    on_progress(received, total);
   }
-  Ok(bytes)
+  file.flush().at("write", dest)?;
+  Ok(())
 }
 
 /// Unpack a zip into `dest`, refusing entries that would escape it.
-fn extract(archive: &[u8], dest: &Path) -> Result<()> {
+fn extract<R: Read + Seek>(archive: R, dest: &Path) -> Result<()> {
   std::fs::create_dir_all(dest).at("create", dest)?;
-  let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
+  let mut zip = zip::ZipArchive::new(archive)?;
   for i in 0..zip.len() {
     let mut entry = zip.by_index(i)?;
     let Some(relative) = entry.enclosed_name() else {
@@ -138,7 +161,7 @@ fn extract(archive: &[u8], dest: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-  use std::io::Write;
+  use std::io::Cursor;
 
   use super::*;
 
@@ -162,7 +185,7 @@ mod tests {
   fn extracts_into_destination() -> Result<()> {
     let dir = tempfile::tempdir().at("create", Path::new("tempdir"))?;
     extract(
-      &zip_of(&[("steamcmd.exe", b"MZ"), ("sub/a.txt", b"hi")]),
+      Cursor::new(zip_of(&[("steamcmd.exe", b"MZ"), ("sub/a.txt", b"hi")])),
       dir.path(),
     )?;
     assert_eq!(
@@ -177,7 +200,7 @@ mod tests {
   fn refuses_path_traversal() -> Result<()> {
     let dir = tempfile::tempdir().at("create", Path::new("tempdir"))?;
     let dest = dir.path().join("dest");
-    let result = extract(&zip_of(&[("../evil.exe", b"x")]), &dest);
+    let result = extract(Cursor::new(zip_of(&[("../evil.exe", b"x")])), &dest);
     assert!(matches!(result, Err(Error::SteamCmd(_))));
     assert!(!dir.path().join("evil.exe").exists());
     Ok(())

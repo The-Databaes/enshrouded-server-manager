@@ -14,7 +14,6 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::Result;
-use crate::pty::Output;
 
 /// Progress updates streamed to the UI over a Tauri channel while SteamCMD
 /// (or its download) runs.
@@ -45,6 +44,7 @@ pub enum SteamCmdEvent {
   #[serde(rename_all = "camelCase")]
   Log { line: String },
   /// The line SteamCMD is still writing; replaced by the next `Log`.
+  #[allow(dead_code, reason = "kept for frontend SteamCmdEvent compatibility")]
   #[serde(rename_all = "camelCase")]
   Partial { line: String },
 }
@@ -70,15 +70,7 @@ pub async fn run_streamed(
   emit(SteamCmdEvent::Log {
     line: format!("> {}", command_line(exe, args)),
   });
-  let code = process::run(exe, args, cancel, |out| {
-    let line = match out {
-      Output::Line(line) => line,
-      Output::Partial(line) => {
-        emit(SteamCmdEvent::Partial { line });
-        return;
-      }
-    };
-    let line = line.as_str();
+  let code = process::run(exe, args, cancel, |line| {
     if let Some(p) = output::parse_progress(line) {
       emit(SteamCmdEvent::Progress {
         percent: p.percent,

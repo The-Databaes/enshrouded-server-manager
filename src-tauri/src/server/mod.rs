@@ -9,13 +9,13 @@ pub mod runtime;
 pub mod settings;
 pub mod settings_file;
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, IoContext, Result};
+use crate::log_tail::LogTailer;
 use crate::steamcmd::output::{
   is_refused_manifest, parse_app_update_result, parse_update_started, AppUpdateResult,
 };
@@ -245,10 +245,7 @@ impl SetAsideManifest {
 
 /// Follows `logs/content_log.txt` next to SteamCMD from the point a job
 /// starts, reporting the download plan for the server when Steam logs it.
-struct ContentLog {
-  path: PathBuf,
-  offset: u64,
-}
+struct ContentLog(LogTailer);
 
 impl ContentLog {
   fn open(steamcmd: &Path) -> Self {
@@ -257,18 +254,21 @@ impl ContentLog {
       .unwrap_or(Path::new("."))
       .join("logs")
       .join("content_log.txt");
-    let offset = std::fs::metadata(&path).map_or(0, |m| m.len());
-    Self { path, offset }
+    Self(LogTailer::from_end(path))
   }
 
   /// Returns whether Steam refused the installed build's manifest.
   async fn watch(mut self, done: &CancellationToken, emit: &impl Fn(SteamCmdEvent)) -> bool {
-    let mut pending = String::new();
     let mut refused_manifest = false;
     loop {
       // Read once more after SteamCMD exits so nothing logged at the end is missed.
       let finished = done.is_cancelled();
-      for line in self.read_new(&mut pending) {
+      let lines = if finished {
+        self.0.drain_all()
+      } else {
+        self.0.read_new()
+      };
+      for line in lines {
         if let Some(plan) = parse_update_started(&line, APP_ID) {
           emit(SteamCmdEvent::DownloadPlan {
             download_total: plan.download_total,
@@ -285,36 +285,6 @@ impl ContentLog {
         () = tokio::time::sleep(Duration::from_millis(750)) => {}
       }
     }
-  }
-
-  /// Complete lines appended since the last call. A missing or unreadable
-  /// log just yields nothing: the UI then falls back to the console numbers.
-  fn read_new(&mut self, pending: &mut String) -> Vec<String> {
-    let Ok(mut file) = std::fs::File::open(&self.path) else {
-      return Vec::new();
-    };
-    let len = file.metadata().map_or(0, |m| m.len());
-    if len < self.offset {
-      // Steam rotated the log.
-      self.offset = 0;
-    }
-    let mut bytes = Vec::new();
-    if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut bytes).is_err() {
-      return Vec::new();
-    }
-    self.offset += bytes.len() as u64;
-    pending.push_str(&String::from_utf8_lossy(&bytes));
-    let mut lines = Vec::new();
-    while let Some(end) = pending.find('\n') {
-      lines.push(
-        pending
-          .drain(..=end)
-          .collect::<String>()
-          .trim_end()
-          .to_owned(),
-      );
-    }
-    lines
   }
 }
 

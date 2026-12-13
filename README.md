@@ -22,17 +22,17 @@ shows a setup screen that either downloads it from Valve into the app data folde
 updated) or points at an existing install. It can be updated, changed or removed later under
 **App settings**.
 
-Everything the app stores lives in `~/.enshrouded-server-manager` (e.g.
-`C:\Users\you\.enshrouded-server-manager`): `config.json`, the app-downloaded SteamCMD in
-`steamcmd\` and, unless you pick another folder, the server files.
+On Windows, new installs store everything in `%LOCALAPPDATA%\EnshroudedServerManager`
+(existing installs with `~/.enshrouded-server-manager` keep using it): `config.json`, the
+app-downloaded SteamCMD in `steamcmd\` and, unless you pick another folder, the server files.
 
 The **Server files** page installs the Enshrouded Dedicated Server (Steam app 2278520, anonymous
 login) with SteamCMD, and can check for updates, update and verify it. Point it at a folder that
 already has the server and it is verified and adopted instead of downloaded again.
 
-SteamCMD runs inside a pseudo-console (ConPTY) so its output streams live: with plain pipes it
-buffers everything until it exits. Every job shows parsed progress (bytes, speed, %) plus the raw
-**live console**.
+SteamCMD runs as a normal background process (`CREATE_NO_WINDOW`, no ConPTY) while the manager
+tails SteamCMD's own `logs/console_log.txt` and `logs/bootstrap_log.txt` for real-time output.
+Every job shows parsed progress (bytes, speed, %) plus the raw **live console**.
 
 ## Running the server
 
@@ -44,15 +44,16 @@ console's join lines), the day's activity, and bans, which can be lifted there. 
 `src-tauri/src/server/runtime.rs`. It is built only on things that don't change when Enshrouded
 updates:
 
-- **Running vs. stopped** comes from the process itself. The server runs in its own
-  pseudo-console (like SteamCMD), so its output streams live.
+- **Running vs. stopped** comes from the process itself. The server runs as a normal background
+  process (no ConPTY) while the manager tails its live `enshrouded_server.log` file.
 - **Online** means it answers Valve's server query protocol (A2S, `server/a2s.rs`) on its query
   port. The Steam game server library answers these, so player counts and readiness don't depend
   on the wording of Enshrouded's log.
-- **Stopping** presses Ctrl+Break in the server's console, which makes it save the world and exit,
-  exactly as when an admin stops it by hand. Ctrl+C isn't used because a process can be started
-  with Ctrl+C disabled and pass that on to everything it launches; Ctrl+Break always gets through.
-  If it hasn't exited after 3 minutes it is force-closed, and the UI offers that sooner.
+- **Stopping** sends a Win32 `CTRL_BREAK_EVENT` to the server's process group, which makes it save
+  the world and exit, exactly as when an admin stops it by hand. Ctrl+C isn't used because a
+  process can be started with Ctrl+C disabled and pass that on to everything it launches;
+  Ctrl+Break always gets through. If it hasn't exited after 3 minutes it is force-closed, and the
+  UI offers that sooner.
 - **Settings** for the dashboard are read from `enshrouded_server.json`. Only the fields the
   manager needs are taken (name, ip, queryPort, slotCount, save/log folders). Anything missing
   or unexpected falls back to the server's defaults.

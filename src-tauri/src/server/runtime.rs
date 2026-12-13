@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,17 @@ use super::processes::{self, Usage, UsageSampler};
 use super::settings::ServerSettings;
 use super::{a2s, SERVER_EXECUTABLE};
 use crate::error::{Error, Result};
-use crate::pty::{self, Output, PtyProcess};
+use crate::log_tail::{format_server_log_line, LogTailer};
+use crate::process::{self, ConsoleMode, ProcessHandle};
 use crate::util::{now, now_ms};
+
+/// Name of the log file Enshrouded writes inside `settings.log_dir`.
+const SERVER_LOG_FILE: &str = "enshrouded_server.log";
+/// How often the server's log file is polled for new lines.
+const LOG_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Cap on fallback stdout lines retained in case the server exits before
+/// opening its log file.
+const MAX_FALLBACK_STDOUT: usize = 500;
 
 /// Console lines kept for the UI (the server's own log file has the rest).
 pub const MAX_LOG_LINES: usize = 5000;
@@ -41,8 +50,6 @@ const QUERY_INTERVAL_RUNNING: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Missed queries in a row before a running server counts as unresponsive.
 const UNRESPONSIVE_AFTER: u32 = 3;
-/// Console output is sent to the UI in batches at most this often.
-const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// When queries say nobody is on, players the console says joined longer
 /// ago than this are dropped (their leave was missed). Queries can lag a
 /// fresh join by a few seconds.
@@ -180,7 +187,7 @@ enum StopKind {
 
 /// The process we started, while it runs.
 struct Run {
-  process: Arc<PtyProcess>,
+  process: Arc<ProcessHandle>,
   started: Instant,
   started_at: u64,
   online_at: Option<u64>,
@@ -331,11 +338,16 @@ impl ServerRuntime {
     self
       .shared
       .log(LineKind::Info, [format!("> {}", quote(&exe))]);
-    let spawned = pty::spawn(&exe, &[], install_dir).map_err(|e| {
-      let message = format!("Couldn't start the server: {e}");
-      self.shared.log(LineKind::Error, [message.clone()]);
-      Error::Server(message)
-    })?;
+    // Snapshot the previous run's log file before spawning so we only stream
+    // lines written by this run once the server rotates/creates it.
+    let log_tailer =
+      LogTailer::after_rotation(PathBuf::from(&settings.log_dir).join(SERVER_LOG_FILE));
+    let spawned =
+      process::spawn(&exe, &[], install_dir, ConsoleMode::GracefulStop).map_err(|e| {
+        let message = format!("Couldn't start the server: {e}");
+        self.shared.log(LineKind::Error, [message.clone()]);
+        Error::Server(message)
+      })?;
     let process = Arc::new(spawned.process);
     let pid = process.pid();
     let done = CancellationToken::new();
@@ -358,7 +370,9 @@ impl ServerRuntime {
     });
     tauri::async_runtime::spawn(watch_process(
       Arc::clone(&self.shared),
-      spawned.output,
+      log_tailer,
+      spawned.stdout,
+      spawned.stderr,
       spawned.exit,
       done.clone(),
     ));
@@ -368,7 +382,7 @@ impl ServerRuntime {
 
   /// Ask the server to save and shut down. Returns straight away; the status
   /// moves to stopped once it has exited.
-  pub fn stop(&self) -> Result<RuntimeStatus> {
+  pub fn stop(&self) -> RuntimeStatus {
     let mut process = None;
     let status = self.shared.change(|s| {
       if let Some(run) = s.run.as_mut().filter(|r| r.stop.is_none()) {
@@ -378,7 +392,7 @@ impl ServerRuntime {
       }
     });
     let Some(process) = process else {
-      return Ok(status);
+      return status;
     };
     self.shared.log(
       LineKind::Info,
@@ -394,11 +408,11 @@ impl ServerRuntime {
       );
       return self.kill();
     }
-    Ok(self.status())
+    self.status()
   }
 
   /// Close the server immediately. Anything since its last save is lost.
-  pub fn kill(&self) -> Result<RuntimeStatus> {
+  pub fn kill(&self) -> RuntimeStatus {
     let mut process = None;
     let status = self.shared.change(|s| {
       if let Some(run) = s.run.as_mut() {
@@ -414,11 +428,9 @@ impl ServerRuntime {
       self
         .shared
         .log(LineKind::Info, ["Forcing the server to close.".to_owned()]);
-      process
-        .kill()
-        .map_err(|e| Error::Server(format!("Couldn't force the server to close: {e}")))?;
+      process.kill();
     }
-    Ok(status)
+    status
   }
 
   /// Wait until the server process has exited (immediately if it isn't
@@ -433,14 +445,12 @@ impl ServerRuntime {
     if !self.is_active() {
       return;
     }
-    if self.stop().is_err() {
-      let _ = self.kill();
-    }
+    self.stop();
     if tokio::time::timeout(timeout, self.wait_stopped())
       .await
       .is_err()
     {
-      let _ = self.kill();
+      self.kill();
       let _ = tokio::time::timeout(Duration::from_secs(10), self.wait_stopped()).await;
     }
   }
@@ -552,7 +562,7 @@ impl Shared {
       }
     });
     if let Some(process) = process {
-      let _ = process.kill();
+      process.kill();
     }
   }
 
@@ -623,33 +633,74 @@ impl State {
   }
 }
 
-/// Forward the server's console to the log until it exits, then record the
-/// exit.
+/// Follow the server's log file and stderr until the process exits, then
+/// record the exit.
 async fn watch_process(
   shared: Arc<Shared>,
-  mut output: mpsc::UnboundedReceiver<Output>,
-  exit: oneshot::Receiver<Option<u32>>,
+  mut log_tailer: LogTailer,
+  mut stdout: mpsc::UnboundedReceiver<String>,
+  mut stderr: mpsc::UnboundedReceiver<String>,
+  mut exit: oneshot::Receiver<Option<u32>>,
   done: CancellationToken,
 ) {
-  let mut batch = Vec::new();
-  let mut flush = tokio::time::interval(LOG_FLUSH_INTERVAL);
-  flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  let mut poll = tokio::time::interval(LOG_POLL_INTERVAL);
+  poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+  let mut fallback_stdout: VecDeque<String> = VecDeque::new();
+  let mut stdout_open = true;
+  let mut stderr_open = true;
+  let code: Option<u32>;
+
   loop {
     tokio::select! {
-      line = output.recv() => match line {
-        Some(Output::Line(text)) => batch.push(text),
-        // The server prints whole lines; partial ones are just the same line
-        // seen early.
-        Some(Output::Partial(_)) => {}
-        None => break,
+      res = &mut exit => {
+        code = res.ok().flatten();
+        break;
+      }
+      line = stdout.recv(), if stdout_open => match line {
+        Some(line) => {
+          if fallback_stdout.len() == MAX_FALLBACK_STDOUT {
+            fallback_stdout.pop_front();
+          }
+          fallback_stdout.push_back(line);
+        }
+        None => stdout_open = false,
       },
-      _ = flush.tick(), if !batch.is_empty() => {
-        shared.console(std::mem::take(&mut batch));
+      line = stderr.recv(), if stderr_open => match line {
+        Some(line) => shared.console(vec![line]),
+        None => stderr_open = false,
+      },
+      _ = poll.tick() => {
+        let lines: Vec<String> = log_tailer
+          .read_new()
+          .into_iter()
+          .map(|l| format_server_log_line(&l))
+          .collect();
+        shared.console(lines);
       }
     }
   }
-  shared.console(batch);
-  let code = exit.await.ok().flatten();
+
+  // Final drain after exit so shutdown/save lines are never lost.
+  let mut tail: Vec<String> = log_tailer
+    .drain_all()
+    .into_iter()
+    .map(|l| format_server_log_line(&l))
+    .collect();
+  while let Ok(line) = stderr.try_recv() {
+    tail.push(line);
+  }
+  while let Ok(line) = stdout.try_recv() {
+    if fallback_stdout.len() == MAX_FALLBACK_STDOUT {
+      fallback_stdout.pop_front();
+    }
+    fallback_stdout.push_back(line);
+  }
+  if !log_tailer.is_active() {
+    // The server exited before creating/rotating its log file: surface
+    // whatever it wrote to stdout so the user sees why it failed to start.
+    tail.extend(fallback_stdout);
+  }
+  shared.console(tail);
   done.cancel();
   shared.finished(code);
 }
@@ -931,7 +982,7 @@ mod tests {
         .max()
     };
     let before = newest_save();
-    runtime.stop()?;
+    runtime.stop();
     assert_eq!(runtime.phase(), Phase::Stopping);
     let stopped = tokio::time::timeout(STOP_TIMEOUT, runtime.wait_stopped()).await;
     assert!(stopped.is_ok(), "the server stopped when asked");

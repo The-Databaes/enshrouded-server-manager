@@ -1,6 +1,7 @@
 mod config;
 mod error;
-mod pty;
+mod log_tail;
+mod process;
 mod server;
 mod splash;
 mod state;
@@ -104,7 +105,9 @@ pub fn run() {
 fn set_up(app: &AppHandle) -> Result<()> {
   app.plugin(tauri_plugin_updater::Builder::new().build())?;
   splash::arm_fallback(app);
-  let data_dir = app.path().home_dir()?.join(state::DATA_DIR_NAME);
+  let home = app.path().home_dir().ok();
+  let local_data = app.path().local_data_dir().ok();
+  let data_dir = state::resolve_data_dir(home.as_deref(), local_data.as_deref())?;
   app.manage(AppState::load(data_dir, Arc::new(app.clone()))?);
   Ok(())
 }
@@ -131,7 +134,7 @@ const CLOSE_REQUESTED_EVENT: &str = "app://close-requested";
 #[tauri::command]
 async fn app_quit(app: AppHandle, state: State<'_, AppState>, force: bool) -> Result<()> {
   if force {
-    state.runtime.kill()?;
+    state.runtime.kill();
     let _ = tokio::time::timeout(Duration::from_secs(10), state.runtime.wait_stopped()).await;
   } else {
     state.runtime.shut_down(STOP_TIMEOUT).await;

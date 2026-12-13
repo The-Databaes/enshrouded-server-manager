@@ -384,19 +384,19 @@ fn start(state: &AppState) -> Result<RuntimeStatus> {
 /// Ask the server to save and shut down.
 #[tauri::command]
 pub async fn server_stop(state: State<'_, AppState>) -> Result<RuntimeStatus> {
-  state.runtime.stop()
+  Ok(state.runtime.stop())
 }
 
 /// Close the server without letting it save.
 #[tauri::command]
 pub async fn server_kill(state: State<'_, AppState>) -> Result<RuntimeStatus> {
-  state.runtime.kill()
+  Ok(state.runtime.kill())
 }
 
 /// Stop the server (letting it save), then start it again.
 #[tauri::command]
 pub async fn server_restart(state: State<'_, AppState>) -> Result<RuntimeStatus> {
-  state.runtime.stop()?;
+  state.runtime.stop();
   state.runtime.wait_stopped().await;
   start(&state)
 }
@@ -427,7 +427,7 @@ pub async fn server_settings_save(
   let dir = configured_dir(&state)?;
   let restart = restart && state.runtime.is_active();
   if restart {
-    state.runtime.stop()?;
+    state.runtime.stop();
     state.runtime.wait_stopped().await;
   }
   let saved = settings_file::save(&dir, &changes)?;

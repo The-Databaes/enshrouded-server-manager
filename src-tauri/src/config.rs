@@ -1,5 +1,5 @@
 //! Persistent app settings, stored as `config.json` in the app data folder
-//! (`~/.enshrouded-server-manager`).
+//! (see [`crate::state::resolve_data_dir`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
