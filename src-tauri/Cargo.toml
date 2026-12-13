@@ -1,6 +1,6 @@
 [package]
 name = "enshrouded-server-manager"
-version = "0.1.0"
+version = "0.1.1"
 description = "Install, run and update an Enshrouded dedicated server"
 authors = ["you"]
 edition = "2021"
@@ -88,4 +88,3 @@ missing_panics_doc = "warn"
 tempfile = "3.27.0"
 # Paused clock, so timeout tests run instantly and deterministically.
 tokio = { version = "1.53.2", features = ["test-util"] }
-
